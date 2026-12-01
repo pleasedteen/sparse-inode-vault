@@ -511,6 +511,44 @@ class Repo:
             raise VersionNotFound(f"version {vid} does not exist")
         return vid
 
+    # ---- cross-repository sync ----------------------------------------
+    def sync_version(
+        self,
+        target: "str | os.PathLike | Repo",
+        version_id: int | str = "latest",
+        *,
+        note: str | None = None,
+        pause_event=None,
+    ):
+        """Publish one version of this repository into *target*.
+
+        *target* is a repository path (opened and closed by the sync) or an
+        open :class:`Repo`.  The target gets its own version row numbered by
+        its own index; every object needed to restore the version is copied,
+        sparse extents and hard-link groups are preserved, and the target is
+        independently restorable after this repository goes away.
+
+        The sync honors this repo's ``pause_event`` / ``pause_marker`` at
+        its acceptance and transfer points (heartbeats keep running).  See
+        :mod:`snaplib.sync` for the full transfer and crash semantics.
+        """
+        from .sync import sync_version as _sync_version
+
+        return _sync_version(
+            self,
+            target,
+            version_id,
+            note=note,
+            pause_event=pause_event,
+        )
+
+    #: Short aliases for :meth:`sync_version`.
+    sync = sync_version
+    sync_to = sync_version
+    sync_repository = sync_version
+    publish = sync_version
+    publish_version = sync_version
+
     # ---- restore -------------------------------------------------------
     def restore(
         self, version_id: int | str, target_dir: str | os.PathLike

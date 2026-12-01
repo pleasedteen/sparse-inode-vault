@@ -253,6 +253,18 @@ class Index:
             row = self._conn.execute("SELECT MAX(id) AS m FROM versions").fetchone()
         return None if row["m"] is None else int(row["m"])
 
+    def version_by_root(self, root_id: bytes) -> VersionRow | None:
+        """Return the oldest version row whose root tree is *root_id* (sync
+        idempotency lookup; content roots are content-addressed)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM versions WHERE root_id=? ORDER BY id LIMIT 1",
+                (root_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return VersionRow(row["id"], row["created_at"], row["note"], bytes(row["root_id"]))
+
     def list_versions(self) -> list[VersionRow]:
         with self._lock:
             rows = self._conn.execute(

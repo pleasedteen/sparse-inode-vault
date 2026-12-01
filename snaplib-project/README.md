@@ -17,6 +17,13 @@
   - 符号链接目标、权限位。
 - **删除版本（delete）**：只删版本索引行，立刻从列表消失、不能再发起恢复；
   已经开始的恢复仍会按原版本完成。
+- **跨库同步（sync）**：把**指定版本**（或 `latest`）发布到另一个本地仓库，
+  目标可以是空库或已有库。目标用自己的索引分配版本号、用自己的 `versions`
+  入口列出版本；对象按内容寻址复制（不跨目录硬链接），源库断开/删除后目标
+  仍可独立恢复，并完整保留稀疏布局与硬链接关系。空库直取末版时只传该版
+  生效的数据页；目标已有上一版时走增量，源库对象累计读取量远低于 256 KiB
+  预算。同步与 archive/restore 一样注册带心跳的操作、预先钉选对象、支持
+  暂停标记与 `SIGKILL` 重试（详见下文[跨库同步](#跨库同步sync)）。
 - **回收空间（gc）**：从「所有现存版本 + 所有心跳存活的在途操作」出发做
   可达性分析，回收无任何使用者的对象。封存/恢复暂停期间，GC 仍能回收已删除
   版本独占、且在途操作用不到的载荷。
@@ -66,6 +73,10 @@ python -m snaplib restore  ./repo 3      ./out-v3
 # 删除版本（空间不会立即释放，需再跑 gc）
 python -m snaplib delete   ./repo 3
 
+# 跨库同步：把源库的指定版本发布到目标库（空库或已有库均可）
+python -m snaplib sync     ./src-repo ./dst-repo 97
+python -m snaplib sync     ./src-repo ./dst-repo latest --note "imported-v97"
+
 # 回收无任何使用者的对象
 python -m snaplib gc       ./repo
 ```
@@ -90,6 +101,24 @@ with Repo("./repo") as repo:
         print("corrupt paths:", result.affected)
     repo.delete_version(vid)
     print(repo.gc())
+
+# 跨库同步：源库的 v97 发布到目标库（路径或已打开的 Repo 均可）
+with Repo("./src-repo", fsync=False) as src:
+    src.store.reset_counter()    # 可选：测量本次同步的源库读取量
+    info = src.sync_version("./dst-repo", 97)   # 等价于 src.sync(...)
+    print(info.target_version_id, info.blocks_copied,
+          f"{src.store.read_bytes / 1024:.1f} KiB read from source")
+
+with Repo("./dst-repo") as dst:
+    print(dst.list_versions())   # 目标用自己的入口、自己的版本号列出
+    dst.restore("latest", "./dst-out")
+```
+
+也可以直接用模块级入口（源/目标都可以是路径或 `Repo`）：
+
+```python
+from snaplib import sync_repositories  # 又名 sync_version / sync_repo / publish_version
+info = sync_repositories("./src-repo", "./dst-repo", "latest")
 ```
 
 ### 损坏隔离语义
@@ -124,6 +153,95 @@ python3 tests/selftest.py
 测试会自动挑选一个能正确报告稀疏空洞的文件系统（优先项目目录，回退 `/tmp`、
 `/dev/shm`）。所有临时数据放在该工作目录，结束后可直接删除
 （`_selftest_work/` 或 `/tmp/snaplib-selftest/`）。
+
+### 跨库同步的专项自测
+
+```bash
+python3 tests/sync_selftest.py
+```
+
+该命令同样自带数据、无需联网、无第三方依赖，约 26 秒完成（56 项检查），
+复用 `fixtures` 的 97 版本单页改写夹具，逐条验证：空库直取末版只传 2048 个
+有效镜像页 + 2 个配置页（链上 96 个已被覆盖的旧基页一个都不传）；源库目录
+改名断开后目标仍逐字节/逐 extent/逐 inode 恢复；目标已有 v96 时同步 v97 的
+源库累计读取为 **约 110 KiB（预算 256 KiB，清单读取与校验读取都计入）**，
+且只复制 1 个新页；暂停期间删除源版本并对两边并发 GC，各自回收无关数据后
+续传成功、目标版本完整且源库幸存的 v96 仍可恢复；子进程写入部分对象后
+`SIGKILL`，重开目标看不到残缺版本、GC  reap 死操作与暂存文件，重试后只有
+一份完整导入（64 MiB 载荷逐字节一致）。
+
+## 跨库同步（sync）
+
+`sync` 是 snaplib 的本地跨库发布入口：把一个源仓库里**已完整提交**的版本
+复制到另一个本地仓库。它不是把两个仓库目录做文件级拷贝，而是走内容寻址
+对象存储与同一套清单编解码，因此目标库始终是一个结构完整、可独立使用的
+snaplib 仓库。
+
+```bash
+python -m snaplib sync SRC_REPO DST_REPO VERSION   # VERSION 为版本 id 或 latest
+```
+
+库入口为 `Repo.sync_version(target, version="latest", note=None,
+pause_event=None)`（别名 `Repo.sync` / `sync_to` / `publish`），以及模块级
+`snaplib.sync_version(source, target, version)`（别名 `sync_repositories`、
+`sync_repo`、`publish_version`）；`source`/`target` 既可以是路径也可以是
+已打开的 `Repo`。返回的 `SyncResult` 带有目标版本号、复制/已存在页数、
+复制字节数与本次源库读取字节数。
+
+### 发布模型：归一化全量清单 + 只传有效页
+
+同步时会沿该版本的 file/delta 链解析出**当前生效的块映射**（与 restore 的
+`_materialize` 同一语义），然后在目标库写出一份归一化的**全量**
+`FileManifest`，其 `blocks` 恰好列出该版本所有有效数据页 id，`extents`
+原样保留：
+
+- **空库直取末版**：只复制生效页。97 版夹具的 v97 有效集是 2048 个镜像页
+  （1952 个首版基页 + 96 个改写页）加 2 个配置小文件块；delta 链里残留的
+  96 个已被覆盖的旧基页不属于 v97，不会传输。实测空目标同步 v97 复制
+  2050 页 / 8,388,690 字节，目标对象数与有效闭包一一对应。
+- **稀疏布局与硬链接**：extent 表、TreeEntry 的 `mode`/`link_group` 以及
+  硬链接成员共享同一文件清单 id 都逐字保留；目标用原有 `restore` 即可重建
+  空洞 extent、符号链接、权限位和多名字共享 inode 的硬链接关系。
+- **目标独立**：目标发布图只含归一化全量清单与有效页，不引用源库的 delta
+  链对象。同步完成后把源库改名/删除，目标仍能恢复，目标自身 GC 也不会遇到
+  悬空清单引用。
+- **目标自己的版本号**：目标在最后一步才 `insert_version`，版本 id 由目标
+  索引的 `AUTOINCREMENT` 分配（已有版本时顺延），note 默认沿用源版本 note，
+  可用 `--note` 覆盖。目标用 `Repo.list_versions()` 或
+  `python -m snaplib versions DST_REPO` 列出。若目标已存在相同内容根的
+  版本，同步返回 `already_synced=True` 而不新增重复行。
+
+### 增量读取预算（目标已有上一版）
+
+目标已有 v96（同样由 sync 导入）时同步 v97：规划阶段只需把 v97 的清单链
+读一遍——96 条紧凑 delta + v1 的全量磁盘清单（约 98 KiB）加各层 tree/配置
+清单，共约 **106 KiB**；传输阶段对每个有效页先在**目标库**做 `exists`
+探测（纯 stat，不产生源库读取），2049 个页目标已存在而跳过，只有 v97 新
+改写的 1 个 4 KiB 页需要从源库 `store.get`（边读边 BLAKE2b 校验，不额外
+产生字节）。重置 `source.store.read_bytes` 后实测累计 **112,590 字节
+（110.0 KiB）≤ 256 KiB**；计数器统计的是 `ObjectStore.get` 读到的全部
+字节，清单读取、校验哈希对应的读取与重复判定路径都包含在内。
+
+### 暂停、删除与崩溃模型
+
+- 同步在**源、目标两个索引**各注册一行 `sync` 操作并启动心跳线程；规划
+  完成后把源版本的**完整存储闭包**（所有 tree/清单 id 以及链上出现过的
+  全部数据块 id，含被后续 delta 取代的祖先页）和目标将包含的全部对象 id
+  分块钉选到 `op_objects`，然后才到达第一个暂停点。
+- 因此同步受理后即使暂停期间删掉源版本，源 GC 的可达集合里仍有同步钉选
+  保护的完整闭包；GC 遍历在遇到已钉选节点时会跳过展开，而同步钉选的是
+  完整闭包，不存在“被钉住的清单挡住其引用块”的缺口。两边 GC 都可以照常
+  回收与本次同步无关的数据（自测中两边各回收约 1 MiB 独占载荷），恢复
+  同步后目标版本完整；同步结束、钉选释放后，源库再 GC 即可回收被删版本
+  的独占对象，源库幸存的其他版本（如 v96）仍可逐字节恢复。
+- `--pause-marker FILE` 对 sync 同样有效：标记文件存在时同步在受理点和
+  每个对象写入点阻塞，心跳照常；库调用可传 `pause_event=` 或在构造
+  `Repo(pause_marker=...)` 时挂接。
+- 对象一律先写 `tmp/obj-*` 再原子 `rename`，版本行最后提交。子进程被
+  `SIGKILL` 后重开目标只能看到完整提交的版本；被杀操作的心跳超时后由
+  GC `reap_stale_ops` 清除，`tmp/` 孤儿暂存文件一并清理。重试时对象写入
+  幂等（已存在的内容对象直接复用），最后只提交一行完整版本——自测中
+  64 MiB 用例强杀后重试，目标恰好 1 个版本且载荷哈希一致。
 
 ## 测量方法与本仓库的实测结果
 
@@ -162,14 +280,16 @@ python3 tests/selftest.py 2>&1 | grep -E "MiB|cold restore"
 snaplib/
 ├── __init__.py
 ├── __main__.py
-├── cli.py            # 命令行入口
+├── cli.py            # 命令行入口（archive/versions/restore/delete/gc/sync）
 ├── codecs.py         # tree/file/delta 清单的紧凑二进制编解码
 ├── errors.py         # 异常类型
 ├── fixtures.py       # 本地稀疏镜像夹具生成
 ├── index.py          # SQLite 索引（版本、在途操作、对象钉选）
 ├── object_store.py   # 内容寻址对象存储 + 读字节计数
-├── repo.py           # Repo：archive/versions/restore/delete/gc
+├── repo.py           # Repo：archive/versions/restore/delete/gc/sync_version
+├── sync.py           # 本地跨库同步：规划有效页、归一化发布、双库钉选/暂停
 └── sparse.py         # SEEK_DATA 探针与零块回退扫描
 tests/
-└── selftest.py       # 一条命令的端到端自测
+├── selftest.py       # 一条命令的端到端自测
+└── sync_selftest.py  # 跨库同步专项自测（预算/稀疏/硬链接/暂停-GC/强杀重试）
 ```
