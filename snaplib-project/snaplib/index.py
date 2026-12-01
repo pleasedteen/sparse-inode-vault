@@ -19,6 +19,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -72,6 +73,34 @@ class Index:
     def checkpoint(self) -> None:
         with self._lock:
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    @contextmanager
+    def barrier(self):
+        """Cross-process write barrier for root-publication / GC critical
+        sections.
+
+        The critical section runs inside one ``BEGIN IMMEDIATE`` transaction,
+        so SQLite's write lock serializes it against every other process and
+        thread using the same index (busy_timeout makes losers wait).  A
+        caller that pairs a filesystem publication (object rename) with the
+        corresponding ``op_objects`` claim can therefore make the two atomic
+        w.r.t. a GC's mark-and-sweep, which runs inside its own barrier.
+
+        Barriers are reentrant on the same connection/thread: a nested
+        ``barrier()`` joins the outer transaction and does not commit it.
+        """
+        with self._lock:
+            if self._conn.in_transaction:
+                yield self._conn
+                return
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def _create_schema(self) -> None:
         with self._lock:
@@ -202,7 +231,12 @@ class Index:
 
     def pin_objects(self, op_id: str, object_ids) -> None:
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            # A caller may already hold a ``barrier()`` transaction on this
+            # connection; in that case the writes join it and the caller
+            # owns commit/rollback.
+            own_transaction = not self._conn.in_transaction
+            if own_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
             try:
                 self._conn.executemany(
                     "INSERT OR IGNORE INTO op_objects(op_id, object_id) VALUES(?, ?)",
@@ -211,9 +245,10 @@ class Index:
                 self._conn.execute(
                     "UPDATE ops SET heartbeat=? WHERE op_id=?", (time.time(), op_id)
                 )
-                self._conn.execute("COMMIT")
+                if own_transaction:
+                    self._conn.execute("COMMIT")
             except BaseException:
-                if self._conn.in_transaction:
+                if own_transaction and self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
 
@@ -230,13 +265,17 @@ class Index:
             return int(cur.lastrowid)
 
     def delete_version(self, version_id: int) -> bytes:
-        with self._lock:
-            row = self._conn.execute(
+        # Atomic with respect to GC's barrier and to restore acceptance: the
+        # SELECT+DELETE is one IMMEDIATE transaction, so a concurrent
+        # restore's resolve-and-pin either commits first (and is accepted)
+        # or observes the missing row (and is refused).
+        with self.barrier() as conn:
+            row = conn.execute(
                 "SELECT root_id FROM versions WHERE id=?", (version_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(version_id)
-            self._conn.execute("DELETE FROM versions WHERE id=?", (version_id,))
+            conn.execute("DELETE FROM versions WHERE id=?", (version_id,))
             return bytes(row["root_id"])
 
     def get_version(self, version_id: int) -> VersionRow | None:

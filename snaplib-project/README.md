@@ -125,6 +125,21 @@ python3 tests/selftest.py
 `/dev/shm`）。所有临时数据放在该工作目录，结束后可直接删除
 （`_selftest_work/` 或 `/tmp/snaplib-selftest/`）。
 
+### 多进程交错验收
+
+```bash
+python3 tests/mp_stress.py            # 完整场景（约 1 分钟，含 40s 混战）
+MP_DURATION=15 python3 tests/mp_stress.py   # 缩短混战窗口
+```
+
+该 harness 用**真实 OS 进程**（`subprocess` 重新拉起本文件的 `--worker`
+模式）在同一个仓库上交错运行 3 个封存、3 个恢复、2 个删版、2 个 GC 进程，
+并包含四个确定性场景：暂停封存时 GC 释放无关已删载荷且新老依赖都能支撑提交后
+恢复；暂停恢复 + 删版的列表/拒绝/已受理完成边界；`SIGKILL` 中途封存后的重开
+与残留回收；以及混战结束后所有幸存版本的台账哈希校验。它要求仓库位于
+跨进程锁可靠的文件系统（`/tmp`、`/dev/shm` 等；某些 FUSE/网络挂载上
+`flock` 与 SQLite 写锁都不跨进程生效，自测会自动回退到 `/tmp`）。
+
 ## 测量方法与本仓库的实测结果
 
 自测中的关键度量都来自仓库自身的计数或文件系统统计：
@@ -146,15 +161,36 @@ python3 tests/selftest.py 2>&1 | grep -E "MiB|cold restore"
 
 ## 并发与崩溃模型（实现约定）
 
-- 每个 archive/restore/gc 在 `ops` 表注册一行，守护线程每 2 秒刷新心跳；
-- archive 边写边把对象 id 钉进 `op_objects`，restore 在任何暂停点**之前**先
-  遍历整版并钉住全部所需对象；
-- GC 的存活集合 = 现存版本可达对象 ∪ 心跳存活操作钉住的对象，因此暂停中的
-  操作精确保护自己用到的对象，其余可照常回收；
+- 每个 archive/restore/gc 在 `ops` 表注册一行，守护线程立即刷新一次心跳，之后按
+  `min(2s, liveness/4)` 的间隔刷新（短 `--liveness` 的中断测试也不会误判存活）；
+- **写屏障（write barrier）**：`Index.barrier()` 是一个 `BEGIN IMMEDIATE`
+  事务临界区，跨进程/跨线程由 SQLite 写锁（`busy_timeout`）串行化。所有「根集合
+  变更 + 文件系统可见性」配对都在同一个屏障内完成：
+  - archive 每写一个对象，`Repo._put` 在**同一个屏障**里完成对象原子 rename 与
+    `op_objects` 钉选——对象不存在「已落盘但未声明归属」的窗口；
+  - archive 开始时在屏障内捕获当前最新版本根并钉选，随后遍历钉住整棵旧依赖图
+    （tree/file/delta 链与数据块），因此并发删旧版 + GC 不会抽走 delta 复用的
+    旧依赖；
+  - restore 的「解析版本 + 钉根」、`delete_version` 的「SELECT+DELETE」、
+    GC 的「标记 + 清扫 + 清 tmp」各自都是一个屏障临界区；
+- GC 在**自己的屏障内**重新读取权威根集合（现存版本根 ∪ 心跳存活操作的钉选）
+  并完成可达性遍历与删除，不再使用屏障外冻结的快照；钉选的 manifest 根会被
+  继续展开其依赖（钉选原始数据块则为终端节点）。因此 GC 与并发提交的
+  archive/受理中的 restore 之间没有快照缺口；
+- GC 的存活集合 = 现存版本可达对象 ∪ 心跳存活操作钉住的对象，所以暂停中的
+  archive/restore 精确保护自己用到的对象，无关的已删载荷仍可被同一轮 GC 回收；
 - `delete` 与恢复的版本解析在同一个 `BEGIN IMMEDIATE` 事务里完成，删除与恢复
-  之间有明确的输赢边界；
+  之间有明确的输赢边界：删除提交后列表立即消失、新恢复抛 `VersionNotFound`
+  （CLI 退出码 3）；先提交钉根的恢复即已受理，即使版本行随后被删、GC 并发，
+  也凭钉选与 GC 屏障内的图遍历完整完成；
 - 心跳超过 `--liveness` 未更新的操作在 GC 时被判定死亡（`reap_stale_ops`），
-  其钉选不再计入存活集合；`tmp/` 里的孤儿暂存文件也会被 GC 清掉。
+  其钉选不再计入存活集合；`tmp/` 里的孤儿暂存文件在 GC 屏障内清理
+  （活动 `_put` 临界区不可能同时持有 `obj-*` 暂存文件）；
+- 稀疏能力探针会在**源目录**内短暂创建 `.snap-probe-*` 文件；封存遍历与硬链接
+  扫描一律跳过该前缀并容忍其在并发封存同一源目录时消失；
+- 崩溃安全：对象先写临时文件再原子改名，版本行最后才提交。进程被
+  `SIGKILL` 后重开仓库，只能看到完整提交的版本；未提交 archive 已改名的对象
+  与其过期 op 钉选在心跳超时后由 GC 回收，`tmp/` 残留一并清理。
 
 ## 项目结构
 
@@ -171,5 +207,6 @@ snaplib/
 ├── repo.py           # Repo：archive/versions/restore/delete/gc
 └── sparse.py         # SEEK_DATA 探针与零块回退扫描
 tests/
-└── selftest.py       # 一条命令的端到端自测
+├── selftest.py       # 一条命令的端到端自测（功能/预算/损坏/中断）
+└── mp_stress.py      # 本地多进程交错验收（暂停/删版/GC/强杀/进程混战）
 ```

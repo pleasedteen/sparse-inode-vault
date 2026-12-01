@@ -119,15 +119,25 @@ class _Heartbeat(threading.Thread):
         self._index = index
         self._op_id = op_id
         self._stop_event = threading.Event()
+        # Beat soon enough to stay well inside the configured liveness
+        # threshold even when the caller uses a short one (interruption
+        # tests); the default 30s liveness keeps the historical 2s cadence.
+        self._interval = min(
+            HEARTBEAT_INTERVAL, max(0.25, index.liveness_seconds / 4.0)
+        )
 
     def stop(self) -> None:
         self._stop_event.set()
 
     def run(self) -> None:
-        while not self._stop_event.wait(HEARTBEAT_INTERVAL):
+        # Refresh immediately so a freshly registered op is never mistaken
+        # for stale during the first interval, then keep the cadence.
+        while True:
             try:
                 self._index.heartbeat(self._op_id)
             except KeyError:
+                return
+            if self._stop_event.wait(self._interval):
                 return
 
 
@@ -188,15 +198,6 @@ class Repo:
             # Block until released; the heartbeat thread keeps us alive.
             self.pause_event.wait()
 
-    def _pause_archive(
-        self, op_id: str, pending_pins: list[bytes]
-    ) -> None:
-        """Pause point for archive that protects objects already written."""
-        if self.pause_event is None or not self.pause_event.is_set():
-            return
-        self._flush_pins(op_id, pending_pins)
-        self.pause_event.wait()
-
     def reap_stale_ops(self) -> int:
         """Drop rows of operations whose heartbeat has expired."""
         stale = self.index.stale_op_ids()
@@ -225,17 +226,30 @@ class Repo:
         op_id = self.index.register_op("archive", note)
         hb = _Heartbeat(self.index, op_id)
         hb.start()
-        pending_pins: list[bytes] = []
         try:
-            prev_map = self._previous_file_map()
+            # Claim the exact latest version this archive will build deltas
+            # against, inside the write barrier that serializes GC and
+            # delete: the captured root is pinned for this op's lifetime, so
+            # a concurrent delete+GC cannot reclaim the reused old dependency
+            # chain while we read it or after the new version commits.
+            prev_root_id = self._claim_previous_root(op_id)
+            prev_map = (
+                self._file_map_from_root(prev_root_id)
+                if prev_root_id is not None
+                else {}
+            )
+            if prev_root_id is not None:
+                # Pin the whole previous graph (manifests, delta parents and
+                # payload blocks) so reused dependencies are protected exactly
+                # like the newly written objects.
+                self._pin_version_graph(op_id, prev_root_id)
             hard_inodes = self._scan_hard_inodes(source)
             # Probe the *source* filesystem: holes are read from there.
             seek_ok = sparse.seek_supported(source)
             root_id = self._archive_tree(
-                source, Path(""), op_id, prev_map, pending_pins,
+                source, Path(""), op_id, prev_map,
                 {}, {}, hard_inodes, seek_ok,
             )
-            self._flush_pins(op_id, pending_pins)
             version_id = self.index.insert_version(root_id, note)
             self.index.pin_one(op_id, root_id)
             self.index.checkpoint()
@@ -245,41 +259,82 @@ class Repo:
             hb.join(timeout=5)
             self.index.finish_op(op_id)
 
+    def _claim_previous_root(self, op_id: str) -> bytes | None:
+        """Capture the current latest version root and pin it for *op_id*.
+
+        Runs inside the index write barrier, so the capture is linearizable
+        against delete and against GC's authoritative root snapshot.
+        """
+        with self.index.barrier() as conn:
+            row = conn.execute("SELECT MAX(id) AS m FROM versions").fetchone()
+            latest_id = row["m"]
+            if latest_id is None:
+                return None
+            root_row = conn.execute(
+                "SELECT root_id FROM versions WHERE id=?", (latest_id,)
+            ).fetchone()
+            root_id = bytes(root_row["root_id"])
+            conn.execute(
+                "INSERT OR IGNORE INTO op_objects(op_id, object_id)"
+                " VALUES(?, ?)",
+                (op_id, root_id),
+            )
+            conn.execute(
+                "UPDATE ops SET heartbeat=? WHERE op_id=?",
+                (time.time(), op_id),
+            )
+            return root_id
+
     def _scan_hard_inodes(self, root: Path) -> set[tuple[int, int]]:
         """Return (st_dev, st_ino) keys of files with multiple hard links."""
         seen: set[tuple[int, int]] = set()
         hard: set[tuple[int, int]] = set()
         for dirpath, dirnames, filenames in os.walk(root):
             for name in filenames:
-                p = Path(dirpath) / name
-                if p.is_symlink():
+                if name.startswith(".snap-probe-"):
+                    # Transient sparse probe from a concurrent archive run.
                     continue
-                key = (p.stat().st_dev, p.stat().st_ino)
+                p = Path(dirpath) / name
+                try:
+                    if p.is_symlink():
+                        continue
+                    st = p.stat()
+                except FileNotFoundError:
+                    # A concurrent run's scratch file vanished mid-walk.
+                    continue
+                key = (st.st_dev, st.st_ino)
                 if key in seen:
                     hard.add(key)
                 seen.add(key)
         return hard
 
-    def _flush_pins(self, op_id: str, pending: list[bytes]) -> None:
-        if pending:
-            self.index.pin_objects(op_id, pending)
-            pending.clear()
+    def _put(self, data: bytes, op_id: str) -> bytes:
+        """Publish an object and claim it for *op_id* atomically.
 
-    def _put(self, data: bytes, op_id: str, pending: list[bytes]) -> bytes:
-        oid = self.store.put(data)
-        pending.append(oid)
-        if len(pending) >= 128:
-            self._flush_pins(op_id, pending)
+        The object rename and the ``op_objects`` pin commit inside one
+        ``BEGIN IMMEDIATE`` barrier transaction.  GC's mark-and-sweep runs
+        inside its own barrier, so the two critical sections are serialized:
+        a GC either sees this pin in its fresh root snapshot or waits until
+        the publication+claim has committed.  There is no window in which the
+        object exists under its content path but is still unclaimed.
+        """
+        with self.index.barrier() as conn:
+            oid = self.store.put(data)
+            conn.execute(
+                "INSERT OR IGNORE INTO op_objects(op_id, object_id)"
+                " VALUES(?, ?)",
+                (op_id, oid),
+            )
+            conn.execute(
+                "UPDATE ops SET heartbeat=? WHERE op_id=?",
+                (time.time(), op_id),
+            )
         return oid
 
-    def _previous_file_map(self) -> dict[str, bytes]:
-        """Relative path -> file-manifest object id for the latest version."""
-        latest = self.index.latest_version_id()
-        if latest is None:
-            return {}
-        row = self.index.get_version(latest)
+    def _file_map_from_root(self, tree_id: bytes) -> dict[str, bytes]:
+        """Relative path -> file-manifest object id for one version root."""
         out: dict[str, bytes] = {}
-        self._collect_file_paths(row.root_id, Path(""), out)
+        self._collect_file_paths(tree_id, Path(""), out)
         return out
 
     def _collect_file_paths(self, tree_id: bytes, rel: Path, out: dict) -> None:
@@ -298,7 +353,6 @@ class Repo:
         rel: Path,
         op_id: str,
         prev_map: dict[str, bytes],
-        pending: list[bytes],
         inode_primary: dict[tuple[int, int], str],
         file_ids: dict[str, bytes],
         hard_inodes: set[tuple[int, int]],
@@ -309,6 +363,13 @@ class Repo:
             children = sorted(it, key=lambda d: d.name)
         for child in children:
             name = child.name
+            # sparse.seek_supported() drops a transient ``.snap-probe-*``
+            # file in the source directory to probe that filesystem's hole
+            # reporting.  A concurrent archive of the same source can list
+            # such a probe while it exists; these are library scratch files,
+            # never user data, so skip them even if they appear in the walk.
+            if name.startswith(".snap-probe-"):
+                continue
             full = dir_path / name
             st = child.stat(follow_symlinks=False)
             rel_str = str(rel / name)
@@ -324,9 +385,9 @@ class Repo:
                 )
                 continue
             if child.is_dir(follow_symlinks=False):
-                self._pause_archive(op_id, pending)
+                self._maybe_pause()
                 sub_id = self._archive_tree(
-                    full, rel / name, op_id, prev_map, pending,
+                    full, rel / name, op_id, prev_map,
                     inode_primary, file_ids, hard_inodes, seek_ok,
                 )
                 entries.append(TreeEntry(name, KIND_DIR, st.st_mode & 0o7777, sub_id))
@@ -340,8 +401,7 @@ class Repo:
                     file_id = file_ids[group_rel]
                 else:
                     file_id = self._archive_file(
-                        full, st, rel_str, prev_map, op_id, pending, None,
-                        seek_ok,
+                        full, st, rel_str, prev_map, op_id, seek_ok,
                     )
                     file_ids[rel_str] = file_id
                     inode_primary[key] = rel_str
@@ -360,7 +420,7 @@ class Repo:
                 continue
             raise SnapshotError(f"unsupported file type in source: {full}")
         tree = TreeManifest(entries)
-        return self._put(tree.encode(), op_id, pending)
+        return self._put(tree.encode(), op_id)
 
     def _archive_file(
         self,
@@ -369,11 +429,9 @@ class Repo:
         rel_str: str,
         prev_map: dict[str, bytes],
         op_id: str,
-        pending: list[bytes],
-        link_group: str | None,
         seek_ok: bool,
     ) -> bytes:
-        self._pause_archive(op_id, pending)
+        self._maybe_pause()
         fd = os.open(full, os.O_RDONLY)
         try:
             extents = sparse.scan_extents(fd, st.st_size, seek_ok)
@@ -386,7 +444,7 @@ class Repo:
                 offset = i * BLOCK_SIZE
                 length = min(BLOCK_SIZE, st.st_size - offset)
                 data = os.pread(fd, length, offset)
-                stored_blocks.append(self._put(data, op_id, pending))
+                stored_blocks.append(self._put(data, op_id))
         finally:
             os.close(fd)
 
@@ -399,20 +457,17 @@ class Repo:
             blocks=stored_blocks,
         )
         prev_id = prev_map.get(rel_str)
-        if prev_id is not None and link_group is None:
-            delta_id = self._maybe_make_delta(
-                manifest, prev_id, op_id, pending
-            )
+        if prev_id is not None:
+            delta_id = self._maybe_make_delta(manifest, prev_id, op_id)
             if delta_id is not None:
                 return delta_id
-        return self._put(manifest.encode(), op_id, pending)
+        return self._put(manifest.encode(), op_id)
 
     def _maybe_make_delta(
         self,
         current: FileManifest,
         prev_id: bytes,
         op_id: str,
-        pending: list[bytes],
     ) -> bytes | None:
         try:
             head = codecs.decode(self.store.get(prev_id))
@@ -453,7 +508,7 @@ class Repo:
             extents=None if same_extents else current.extents,
             changes=changes,
         )
-        return self._put(delta.encode(), op_id, pending)
+        return self._put(delta.encode(), op_id)
 
     def _materialize(
         self, head
@@ -520,28 +575,26 @@ class Repo:
         hb.start()
         target = Path(target_dir).resolve()
         try:
-            # Pin the root and verify the version atomically, so a concurrent
-            # delete either loses the race or wins it fully.
-            with self.index._lock:
-                self.index._conn.execute("BEGIN IMMEDIATE")
-                try:
-                    vid = self._resolve_version(version_id)
-                    row = self.index.get_version(vid)
-                    root_id = row.root_id
-                    self.index._conn.execute(
-                        "INSERT OR IGNORE INTO op_objects(op_id, object_id)"
-                        " VALUES(?, ?)",
-                        (op_id, root_id),
-                    )
-                    self.index._conn.execute(
-                        "UPDATE ops SET heartbeat=? WHERE op_id=?",
-                        (time.time(), op_id),
-                    )
-                    self.index._conn.execute("COMMIT")
-                except BaseException:
-                    if self.index._conn.in_transaction:
-                        self.index._conn.execute("ROLLBACK")
-                    raise
+            # Resolve the version and pin its root in one barrier transaction,
+            # so a concurrent delete either loses the race (our pin commits
+            # first and the restore is accepted) or wins it fully (the row is
+            # gone and _resolve_version raises VersionNotFound).  The barrier
+            # is the same write lock GC takes for its authoritative mark and
+            # sweep, so an accepted root pin is always visible to a GC that
+            # runs afterwards.
+            with self.index.barrier() as conn:
+                vid = self._resolve_version(version_id)
+                row = self.index.get_version(vid)
+                root_id = row.root_id
+                conn.execute(
+                    "INSERT OR IGNORE INTO op_objects(op_id, object_id)"
+                    " VALUES(?, ?)",
+                    (op_id, root_id),
+                )
+                conn.execute(
+                    "UPDATE ops SET heartbeat=? WHERE op_id=?",
+                    (time.time(), op_id),
+                )
 
             if target.exists():
                 if not target.is_dir() or any(target.iterdir()):
@@ -838,49 +891,33 @@ class Repo:
         hb = _Heartbeat(self.index, op_id)
         hb.start()
         try:
-            live: set[bytes] = set(self.index.all_pinned_ids())
-            queue: list[tuple[bytes, str]] = []
-            for row in self.index.list_versions():
-                queue.append((row.root_id, "tree"))
-            # Pinned objects have no statically known type; classify on read.
-            for oid in list(live):
-                queue.append((oid, "unknown"))
+            # The whole mark-and-sweep runs inside one barrier critical
+            # section.  Every root publication (the atomic object+pin claim
+            # in _put, the restore acceptance transaction, the archive
+            # previous-root claim, batch pin writes and version insert/
+            # delete) takes the same SQLite write lock, so while this section
+            # runs no new root can commit and no object can be published
+            # without its claim.  The fresh root snapshot taken below is
+            # therefore authoritative for the sweep in the same section; a GC
+            # can no longer freeze a snapshot and then sweep objects a
+            # concurrently committing archive/restore needs.
+            with self.index.barrier():
+                live = self._collect_live()
 
-            while queue:
-                self._maybe_pause()
-                oid, kind = queue.pop()
-                if oid in live:
-                    continue
-                live.add(oid)
-                if kind == "block":
-                    continue
-                try:
-                    data = self.store.get(oid)
-                except MissingObject as exc:
-                    raise GCFailed(
-                        f"reachable object missing, aborting GC: {exc}"
-                    ) from None
-                except ObjectCorrupt as exc:
-                    raise GCFailed(
-                        f"reachable object corrupt, aborting GC: {exc}"
-                    ) from None
-                self._enqueue_manifest(data, oid, queue, kind)
-
-            res.live_objects_before = self.store.count()
-            for oid in self.store.all_ids():
-                self._maybe_pause()
-                if oid in live:
-                    continue
-                path = self.store._path(oid)
-                try:
-                    size = path.stat().st_size
-                except FileNotFoundError:
-                    continue
-                if self.store.delete(oid):
-                    res.reclaimed_objects += 1
-                    res.reclaimed_bytes += size
-            res.live_objects_after = self.store.count()
-            self._cleanup_orphan_tmp()
+                res.live_objects_before = self.store.count()
+                for oid in self.store.all_ids():
+                    if oid in live:
+                        continue
+                    path = self.store._path(oid)
+                    try:
+                        size = path.stat().st_size
+                    except FileNotFoundError:
+                        continue
+                    if self.store.delete(oid):
+                        res.reclaimed_objects += 1
+                        res.reclaimed_bytes += size
+                res.live_objects_after = self.store.count()
+                self._cleanup_orphan_tmp()
             self.index.checkpoint()
             return res
         finally:
@@ -888,13 +925,55 @@ class Repo:
             hb.join(timeout=5)
             self.index.finish_op(op_id)
 
+    def _collect_live(self) -> set[bytes]:
+        """Reachability set from committed versions and live-op pins.
+
+        Pinned ids are GC roots *and* are traversed for their manifest
+        dependencies: a pin may name a tree/file/delta manifest as well as a
+        raw 4 KiB block.  A missing or corrupt object on a reachable path
+        aborts GC (``GCFailed``) rather than risking an unsafe sweep.
+        """
+        live: set[bytes] = set()
+        seen: set[bytes] = set()
+        queue: list[tuple[bytes, str]] = []
+        for row in self.index.list_versions():
+            queue.append((row.root_id, "tree"))
+        # Pinned objects have no statically known type; classify on read.
+        for oid in self.index.all_pinned_ids():
+            queue.append((oid, "unknown"))
+
+        while queue:
+            self._maybe_pause()
+            oid, kind = queue.pop()
+            if oid in seen:
+                continue
+            seen.add(oid)
+            live.add(oid)
+            if kind == "block":
+                continue
+            try:
+                data = self.store.get(oid)
+            except MissingObject as exc:
+                raise GCFailed(
+                    f"reachable object missing, aborting GC: {exc}"
+                ) from None
+            except ObjectCorrupt as exc:
+                raise GCFailed(
+                    f"reachable object corrupt, aborting GC: {exc}"
+                ) from None
+            self._enqueue_manifest(data, oid, queue, kind)
+        return live
+
     def _cleanup_orphan_tmp(self) -> int:
         """Remove staging files left behind by force-killed runs.
 
-        Every object write stages in ``tmp/obj-*`` and every restore uses
-        ``.snap-restore-*`` in target dirs (outside the repo); only the
-        former live here.  A file in ``tmp/`` can never be a live object, so
-        unlinking it is always safe.
+        Every object write stages in ``tmp/obj-*`` inside ``ObjectStore.put``
+        and every restore uses ``.snap-restore-*`` in target dirs (outside the
+        repo); only the former live here.  This runs inside GC's write
+        barrier, so no live ``_put`` critical section can have an
+        ``obj-*`` staging file open or named while the cleanup scans: a
+        process killed mid-write leaves its staging file behind and it is
+        safe to unlink.
         """
         removed = 0
         tmp = self.store.tmp_dir
