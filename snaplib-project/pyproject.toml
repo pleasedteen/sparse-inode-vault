@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "snaplib"
+version = "1.0.0"
+description = "Single-machine content-addressed snapshot repository for VM images and companion directories"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Test Infrastructure Team" }]
+keywords = ["snapshot", "backup", "sparse", "content-addressable", "vm-image"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: System :: Archiving",
+]
+# Pure standard library: no runtime dependencies.
+dependencies = []
+
+[project.scripts]
+snaplib = "snaplib.cli:main"
+
+[tool.setuptools]
+packages = ["snaplib"]
