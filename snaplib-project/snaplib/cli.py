@@ -12,6 +12,7 @@ python -m snaplib gc       ./repo
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 
@@ -50,7 +51,38 @@ def _build_parser() -> argparse.ArgumentParser:
     g = sub.add_parser("gc", help="reclaim objects unreachable from live roots")
     g.add_argument("repo")
 
+    i = sub.add_parser(
+        "inspect",
+        help="payload inspection: verify every block used by the retained "
+             "versions; resume with --run-id after a crash",
+    )
+    i.add_argument("repo")
+    i.add_argument("--run-id", default=None,
+                   help="resume or re-print an existing inspection run")
+    i.add_argument("--report-only", action="store_true",
+                   help="do not run checks, only print the stored report")
+    i.add_argument("--note", default="")
+
     return p
+
+
+def _print_inspection_report(report) -> None:
+    print(f"inspection {report.run_id} [{report.status}]")
+    print(
+        f"  locked versions: {len(report.version_ids)} "
+        f"({', '.join(str(v) for v in report.version_ids)})"
+    )
+    print(
+        f"  objects: {report.checked_objects}/{report.total_objects} checked"
+    )
+    if not report.findings:
+        print("  no missing or corrupt payload objects")
+        return
+    print(f"  FINDINGS: {len(report.findings)} bad object(s)")
+    for finding in report.findings:
+        print(f"    - {finding.status} object {finding.object_id}")
+        for vid, rel_path in finding.affected:
+            print(f"        v{vid}  {rel_path}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -59,6 +91,11 @@ def main(argv: list[str] | None = None) -> int:
         with Repo(args.repo, liveness_seconds=args.liveness,
                   fsync=not args.no_fsync,
                   pause_marker=args.pause_marker) as repo:
+            # Test hook: slow the inspection check loop so interruption
+            # tests can catch a partially completed run deterministically.
+            delay = os.environ.get("SNAPLIB_INSPECT_DELAY")
+            if delay:
+                repo._inspect_block_delay = float(delay)
             if args.cmd == "archive":
                 vid = repo.archive(args.source, note=args.note)
                 print(f"archived version {vid}")
@@ -92,6 +129,21 @@ def main(argv: list[str] | None = None) -> int:
                     f"{res.live_objects_after}, stale ops removed: "
                     f"{res.removed_stale_ops})"
                 )
+            elif args.cmd == "inspect":
+                if args.report_only:
+                    if not args.run_id:
+                        print("error: --report-only requires --run-id",
+                              file=sys.stderr)
+                        return 1
+                    report = repo.inspection_report(args.run_id)
+                else:
+                    report = repo.inspect(
+                        run_id=args.run_id, note=args.note
+                    )
+                    print(f"inspection run id: {report.run_id}")
+                _print_inspection_report(report)
+                if not report.ok:
+                    return 4
     except VersionNotFound as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 3

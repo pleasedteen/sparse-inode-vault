@@ -7,13 +7,22 @@ from .errors import (
     SnapshotError,
     VersionNotFound,
 )
-from .repo import GCResult, Repo, RestoreResult, VersionInfo
+from .repo import (
+    GCResult,
+    InspectionFinding,
+    InspectionReport,
+    Repo,
+    RestoreResult,
+    VersionInfo,
+)
 
 __all__ = [
     "Repo",
     "VersionInfo",
     "RestoreResult",
     "GCResult",
+    "InspectionReport",
+    "InspectionFinding",
     "SnapshotError",
     "VersionNotFound",
     "CorruptRepository",

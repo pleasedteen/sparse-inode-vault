@@ -20,6 +20,12 @@
 - **回收空间（gc）**：从「所有现存版本 + 所有心跳存活的在途操作」出发做
   可达性分析，回收无任何使用者的对象。封存/恢复暂停期间，GC 仍能回收已删除
   版本独占、且在途操作用不到的载荷。
+- **载荷巡检（inspect）**：清单完整时启动一次巡检并返回一个**巡检编号**；
+  启动瞬间锁定当时保留的版本集合，逐块校验这些版本实际使用的数据块与清单，
+  报告每个缺失/损坏对象影响的**全部版本与文件路径**（硬链接的每个名字都
+  单独列出）。校验结果按对象持久化：进程被 `SIGKILL` 后重开仓库，用原编号
+  即可续跑，已记录结果的块直接跳过，最终产出完整报告。巡检期间删版与 GC
+  照常工作（见下「巡检与删版/回收的并发语义」）。
 - **崩溃安全**：对象先写临时文件再原子改名，版本行最后才提交。进程被
   `SIGKILL` 后重开仓库，只能看到完整提交的版本；过期操作的心跳超时后，其
   钉选失效，GC 可继续回收无主内容。
@@ -29,6 +35,8 @@
 ```
 repo/
 ├── index.db            # SQLite：versions / ops / op_objects / meta（WAL 模式）
+│                       #         + inspections / inspection_versions /
+│                       #           inspection_refs / inspection_objects
 ├── lock                # 跨进程 flock
 ├── objects/ab/cdef…    # 内容寻址对象，文件名即 BLAKE2b-256 摘要
 │   ├── <raw 4KiB 数据块>
@@ -68,6 +76,13 @@ python -m snaplib delete   ./repo 3
 
 # 回收无任何使用者的对象
 python -m snaplib gc       ./repo
+
+# 载荷巡检：启动并锁定当前保留版本，返回巡检编号
+python -m snaplib inspect  ./repo
+# 强杀后用原编号续跑（已持久化结果的块会被跳过）
+python -m snaplib inspect  ./repo --run-id <编号>
+# 只重新打印某次巡检已落库的报告，不做任何校验
+python -m snaplib inspect  ./repo --run-id <编号> --report-only
 ```
 
 常用全局参数：
@@ -101,6 +116,26 @@ with Repo("./repo") as repo:
 - 受影响文件不会出现在目标目录（写在临时文件里，失败即删，绝不半成品落位）；
 - 其余完好文件照常恢复，目标目录里只留下完整恢复的文件。
 
+### 巡检与删版/回收的并发语义
+
+巡检在 `ops` 表注册为带心跳的操作，把每个**待查**对象钉进 `op_objects`，
+并在每个对象的校验结果持久化后立刻解绑它：
+
+- **锁定版本快照**：启动时把当时所有完整版本的 `(版本号, 根清单 id)` 复制到
+  `inspection_versions`。巡检中删除某版本只删 `versions` 行——它立即从
+  `versions` 列表消失、新的恢复请求立即被拒，但巡检仍按锁定快照把该版本
+  诊断完，报告照常覆盖它。
+- **回收保留待查块**：待查对象始终被巡检钉住，GC 的存活集合包含这些钉选，
+  因此即使某块只属于一个已删除版本，只要还没查完且仍可读，就不会被回收。
+- **回收释放已查块**：每批结果落库后对应钉选即释放；若该对象已无现存版本
+  或其他存活操作引用，GC 在巡检结束前就能回收它。
+- **崩溃续跑**：`SIGKILL` 后心跳停止，超过 `--liveness` 的旧操作被 GC 判定
+  死亡；重开仓库用同一巡检编号续跑时，已在 `inspection_objects` 里的结果
+  直接跳过，缺失的引用边与钉选会重新建立，最终把报告补全。
+- 巡检表（`inspections` / `inspection_versions` / `inspection_refs` /
+  `inspection_objects`）随 `index.db` 一起持久化，报告可随时用
+  `--report-only` 离线重打印。
+
 ## 一条本地测试命令
 
 ```bash
@@ -125,6 +160,25 @@ python3 tests/selftest.py
 `/dev/shm`）。所有临时数据放在该工作目录，结束后可直接删除
 （`_selftest_work/` 或 `/tmp/snaplib-selftest/`）。
 
+### 巡检特性的离线验证命令
+
+```bash
+python3 tests/inspection_selftest.py
+```
+
+同样**自带数据、无需联网、无第三方依赖**，约 6 秒内（预算 80 秒）跑完，任一
+断言失败即返回非零。它用本地夹具注入「字节翻转 + 整对象删除」两类损坏并
+`SIGKILL` 巡检进程，逐项验证：
+
+1. 清单完整时启动巡检并拿到编号，锁定当时保留的版本；
+2. 巡检运行中删版：列表立即更新、新恢复立即被拒，而锁定快照仍被完整诊断；
+3. 巡检存活期间反复 GC：待查且仍可读的块（含已删版本独占块）一律保留，
+   已查完且无其他引用的块在巡检结束前即被实际回收；
+4. 强杀巡检后用**原编号续跑**：跳过已持久化结果的块，补完全部校验，报告
+   列出缺失/损坏对象影响的所有版本与路径（含硬链接的每个名字）；
+5. 心跳过期后 GC 清理强杀操作的残留钉选并回收独占块，存活版本恢复时精确
+   隔离坏路径；以及 CLI `inspect --run-id/--report-only` 的离线往返。
+
 ## 测量方法与本仓库的实测结果
 
 自测中的关键度量都来自仓库自身的计数或文件系统统计：
@@ -146,15 +200,22 @@ python3 tests/selftest.py 2>&1 | grep -E "MiB|cold restore"
 
 ## 并发与崩溃模型（实现约定）
 
-- 每个 archive/restore/gc 在 `ops` 表注册一行，守护线程每 2 秒刷新心跳；
+- 每个 archive/restore/gc/inspect 在 `ops` 表注册一行，守护线程每 2 秒刷新心跳；
 - archive 边写边把对象 id 钉进 `op_objects`，restore 在任何暂停点**之前**先
   遍历整版并钉住全部所需对象；
 - GC 的存活集合 = 现存版本可达对象 ∪ 心跳存活操作钉住的对象，因此暂停中的
-  操作精确保护自己用到的对象，其余可照常回收；
+  操作精确保护自己用到的对象，其余可照常回收；可达图遍历用独立的 `visited`
+  去重集合，保证即便某对象已被钉住，它引用的子对象仍会被完整遍历到；
+- inspect 启动时把保留版本快照进 `inspection_versions`，把每个对象→(版本,
+  路径) 边写入 `inspection_refs`（硬链接每个名字一行，delta 链整条展开），
+  待查对象钉进 `op_objects`；每批校验结果写入 `inspection_objects` 后即解绑
+  对应钉选，所以 GC 能在巡检结束前回收已查完且无其他用途的对象，而待查块
+  始终受保护；
 - `delete` 与恢复的版本解析在同一个 `BEGIN IMMEDIATE` 事务里完成，删除与恢复
-  之间有明确的输赢边界；
+  之间有明确的输赢边界；巡检不依赖 `versions` 行，删版后仍按快照完成诊断；
 - 心跳超过 `--liveness` 未更新的操作在 GC 时被判定死亡（`reap_stale_ops`），
-  其钉选不再计入存活集合；`tmp/` 里的孤儿暂存文件也会被 GC 清掉。
+  其钉选不再计入存活集合；`tmp/` 里的孤儿暂存文件也会被 GC 清掉。巡检被
+  `SIGKILL` 后用原编号重开即可续跑，已落库的对象结果不会重复校验。
 
 ## 项目结构
 
@@ -166,10 +227,11 @@ snaplib/
 ├── codecs.py         # tree/file/delta 清单的紧凑二进制编解码
 ├── errors.py         # 异常类型
 ├── fixtures.py       # 本地稀疏镜像夹具生成
-├── index.py          # SQLite 索引（版本、在途操作、对象钉选）
+├── index.py          # SQLite 索引（版本、在途操作、对象钉选、巡检表）
 ├── object_store.py   # 内容寻址对象存储 + 读字节计数
-├── repo.py           # Repo：archive/versions/restore/delete/gc
+├── repo.py           # Repo：archive/versions/restore/delete/gc/inspect
 └── sparse.py         # SEEK_DATA 探针与零块回退扫描
 tests/
-└── selftest.py       # 一条命令的端到端自测
+├── selftest.py             # 一条命令的端到端自测
+└── inspection_selftest.py  # 巡检特性的离线损坏/强杀/续跑/回收自测
 ```

@@ -24,6 +24,7 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -83,6 +84,35 @@ class GCResult:
     removed_stale_ops: int = 0
     live_objects_before: int = 0
     live_objects_after: int = 0
+
+
+@dataclass
+class InspectionFinding:
+    """One missing/corrupt object and every (version, path) it affects."""
+
+    object_id: str
+    status: str  # "missing" or "corrupt"
+    affected: list[tuple[int, str]] = field(default_factory=list)
+
+
+@dataclass
+class InspectionReport:
+    run_id: str
+    status: str
+    version_ids: list[int]
+    total_objects: int = 0
+    checked_objects: int = 0
+    findings: list[InspectionFinding] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.findings
+
+
+# Object check status strings persisted in inspection_objects.
+_INSPECT_OK = "ok"
+_INSPECT_MISSING = "missing"
+_INSPECT_CORRUPT = "corrupt"
 
 
 class FilePauseEvent:
@@ -162,6 +192,9 @@ class Repo:
         fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_SH)
         self.store = ObjectStore(self.root, fsync=fsync)
         self.index = Index(self.root / "index.db", liveness_seconds=liveness_seconds)
+        # Per-object delay inside an inspection's check loop, used by the
+        # interruption tests to park the run mid-batch deterministically.
+        self._inspect_block_delay = 0.0
         if pause_event is not None:
             self.pause_event = pause_event
         elif pause_marker is not None:
@@ -830,6 +863,284 @@ class Repo:
         if rel_str not in result.affected:
             result.affected.append(rel_str)
 
+    # ---- payload inspection -------------------------------------------
+    def inspect(self, run_id: str | None = None, note: str = "") -> InspectionReport:
+        """Run (or resume) a payload inspection and return its full report.
+
+        A fresh inspection first snapshots the currently complete versions,
+        which *locks the retained set*: later deletions remove the version
+        row but the inspection keeps diagnosing that snapshot.  Results are
+        persisted per object, so a process killed with SIGKILL can be
+        reopened and resumed with the same run id; objects whose result is
+        already recorded are skipped.
+
+        While the inspection runs it pins every object still to be checked,
+        protecting them from GC; each persisted result releases that
+        object's pin, so objects already checked (and used nowhere else)
+        become reclaimable before the inspection finishes.
+        """
+        op_id = self.index.register_op("inspect", note)
+        hb = _Heartbeat(self.index, op_id)
+        hb.start()
+        try:
+            if run_id is None:
+                run_id = self._start_inspection(op_id, note)
+            else:
+                row = self.index.get_inspection(run_id)
+                if row is None:
+                    raise SnapshotError(
+                        f"inspection {run_id} does not exist"
+                    )
+                if row["status"] == "completed":
+                    return self.inspection_report(run_id)
+            self._enumerate_inspection_refs(op_id, run_id)
+            self._check_inspection_objects(op_id, run_id)
+            self.index.set_inspection_status(run_id, "completed")
+            self.index.checkpoint()
+            return self.inspection_report(run_id)
+        finally:
+            hb.stop()
+            hb.join(timeout=5)
+            self.index.finish_op(op_id)
+
+    def _start_inspection(self, op_id: str, note: str) -> str:
+        """Lock the set of currently complete versions into a new run."""
+        rows = self.index.list_versions()
+        if not rows:
+            raise SnapshotError("cannot inspect: repository has no versions")
+        run_id = uuid.uuid4().hex
+        self.index.create_inspection(run_id, note=note)
+        self.index.add_inspection_versions(
+            (run_id, r.id, r.root_id, r.note) for r in rows
+        )
+        # The roots themselves are GC roots of the inspection graph.
+        self.index.pin_objects(op_id, [r.root_id for r in rows])
+        return run_id
+
+    def _inspect_pause(self) -> None:
+        """Pause point for the check phase.
+
+        Enumeration runs without pausing so that, whenever this method
+        parks the inspection, the *entire* referenced graph is already
+        persisted in ``inspection_refs`` and pinned in ``op_objects``.
+        In the check phase every still-pending object was pinned upfront,
+        and each persisted result batch releases its pins, so a concurrent
+        GC can reclaim only objects already checked and used nowhere else.
+        """
+        self._maybe_pause()
+
+    def _enumerate_inspection_refs(self, op_id: str, run_id: str) -> None:
+        """Walk every locked version and persist (object, path) edges.
+
+        The walk is crash-tolerant: missing/corrupt manifests are recorded
+        as refs anyway (their later check produces the finding), and the
+        whole graph is pinned so a concurrent GC cannot reclaim a
+        still-to-be-checked object.  Re-running after a kill only adds
+        missing rows; already-checked objects lose their pin again.
+        """
+        ref_rows: list[tuple] = []
+        pin_batch: list[bytes] = []
+
+        def flush() -> None:
+            if ref_rows:
+                self.index.add_inspection_refs(ref_rows)
+                ref_rows.clear()
+            if pin_batch:
+                self.index.pin_objects(op_id, pin_batch)
+                pin_batch.clear()
+
+        already_checked = self.index.checked_inspection_ids(run_id)
+        for vrow in self.index.list_inspection_versions(run_id):
+            vid = int(vrow["version_id"])
+            root_id = bytes(vrow["root_id"])
+            self._inspect_walk_tree(
+                op_id, root_id, Path(""), vid, run_id, ref_rows, pin_batch,
+                already_checked,
+            )
+            flush()
+
+    def _inspect_walk_tree(
+        self,
+        op_id: str,
+        tree_id: bytes,
+        rel: Path,
+        vid: int,
+        run_id: str,
+        ref_rows: list[tuple],
+        pin_batch: list[bytes],
+        already_checked: set[bytes],
+    ) -> None:
+        rel_str = str(rel) or "."
+        ref_rows.append((run_id, vid, tree_id, rel_str))
+        if tree_id not in already_checked:
+            pin_batch.append(tree_id)
+        try:
+            tree = codecs.decode(self.store.get(tree_id))
+        except (MissingObject, ObjectCorrupt, ValueError):
+            # Unreadable directory manifest: nothing below is reachable;
+            # the tree object's own check records the finding.
+            return
+        for e in tree.entries:
+            if e.ref is None:
+                continue  # symlink: target is inlined, no payload object
+            rel_path = rel / e.name
+            if e.kind == KIND_DIR:
+                self._inspect_walk_tree(
+                    op_id, e.ref, rel_path, vid, run_id, ref_rows, pin_batch,
+                    already_checked,
+                )
+            elif e.kind == KIND_FILE:
+                self._inspect_walk_file(
+                    op_id, e.ref, rel_path, vid, run_id, ref_rows, pin_batch,
+                    already_checked,
+                )
+            # Batch thresholds only flush refs/pins; enumeration itself has
+            # no pause point so the whole graph is pinned before any check-
+            # phase pause can let GC run.
+            if len(ref_rows) >= 256 or len(pin_batch) >= 256:
+                if ref_rows:
+                    self.index.add_inspection_refs(ref_rows)
+                    ref_rows.clear()
+                if pin_batch:
+                    self.index.pin_objects(op_id, pin_batch)
+                    pin_batch.clear()
+
+    def _inspect_walk_file(
+        self,
+        op_id: str,
+        head_id: bytes,
+        rel: Path,
+        vid: int,
+        run_id: str,
+        ref_rows: list[tuple],
+        pin_batch: list[bytes],
+        already_checked: set[bytes],
+    ) -> None:
+        """Follow a full/delta manifest chain, recording every object id."""
+        rel_str = str(rel)
+        seen: set[bytes] = set()
+        queue: list[bytes] = [head_id]
+        while queue:
+            oid = queue.pop()
+            if oid in seen:
+                continue
+            seen.add(oid)
+            ref_rows.append((run_id, vid, oid, rel_str))
+            if oid not in already_checked:
+                pin_batch.append(oid)
+            if len(ref_rows) >= 256 or len(pin_batch) >= 256:
+                if ref_rows:
+                    self.index.add_inspection_refs(ref_rows)
+                    ref_rows.clear()
+                if pin_batch:
+                    self.index.pin_objects(op_id, pin_batch)
+                    pin_batch.clear()
+            try:
+                manifest = codecs.decode(self.store.get(oid))
+            except (MissingObject, ObjectCorrupt, ValueError):
+                continue  # this object's check will produce the finding
+            if isinstance(manifest, FileManifest):
+                for bid in manifest.blocks:
+                    ref_rows.append((run_id, vid, bid, rel_str))
+                    if bid not in already_checked:
+                        pin_batch.append(bid)
+            elif isinstance(manifest, DeltaManifest):
+                queue.append(manifest.parent)
+                for _, bid in manifest.changes:
+                    if bid is not None:
+                        ref_rows.append((run_id, vid, bid, rel_str))
+                        if bid not in already_checked:
+                            pin_batch.append(bid)
+            # Tree manifests never appear in a file chain.
+
+    def _check_inspection_objects(self, op_id: str, run_id: str) -> None:
+        """Verify every referenced object exactly once; release pins as we go."""
+        all_ids = self.index.all_inspection_ref_ids(run_id)
+        done = self.index.checked_inspection_ids(run_id)
+        # A resumed run must re-protect objects whose result was lost with
+        # the killed process's pins.
+        pending = sorted(all_ids - done)
+        if pending:
+            for i in range(0, len(pending), 256):
+                self.index.pin_objects(op_id, pending[i : i + 256])
+        batch: list[tuple[bytes, str]] = []
+        checked_batch: list[bytes] = []
+        BATCH = 16
+        for oid in pending:
+            # Test hook to slow the loop; the object is still pinned from
+            # the upfront pinning, so parking here cannot let GC take it.
+            if self._inspect_block_delay > 0:
+                time.sleep(self._inspect_block_delay)
+            try:
+                self.store.get(oid)
+                status = _INSPECT_OK
+            except MissingObject:
+                status = _INSPECT_MISSING
+            except ObjectCorrupt:
+                status = _INSPECT_CORRUPT
+            batch.append((oid, status))
+            checked_batch.append(oid)
+            if len(batch) >= BATCH:
+                self._persist_inspection_batch(
+                    op_id, run_id, batch, checked_batch
+                )
+                batch.clear()
+                checked_batch.clear()
+                # Pause only after this batch's results are persisted and
+                # its pins released.  Every object still in ``pending`` was
+                # pinned upfront and remains pinned, so a concurrent GC can
+                # reclaim only objects already checked and used nowhere
+                # else; a block parked here but still referenced by a live
+                # version stays reachable through that version's root.
+                self._inspect_pause()
+        if batch:
+            self._persist_inspection_batch(
+                op_id, run_id, batch, checked_batch
+            )
+
+    def _persist_inspection_batch(
+        self,
+        op_id: str,
+        run_id: str,
+        batch: list[tuple[bytes, str]],
+        checked_batch: list[bytes],
+    ) -> None:
+        """Persist results first, then release the pins for these objects."""
+        self.index.add_inspection_results(run_id, batch)
+        self.index.unpin_objects(op_id, checked_batch)
+
+    def inspection_report(self, run_id: str) -> InspectionReport:
+        row = self.index.get_inspection(run_id)
+        if row is None:
+            raise SnapshotError(f"inspection {run_id} does not exist")
+        version_ids = [
+            int(r["version_id"])
+            for r in self.index.list_inspection_versions(run_id)
+        ]
+        total = len(self.index.all_inspection_ref_ids(run_id))
+        checked = len(self.index.checked_inspection_ids(run_id))
+        grouped: dict[bytes, InspectionFinding] = {}
+        for f in self.index.inspection_findings(run_id):
+            oid = bytes(f["object_id"])
+            finding = grouped.get(oid)
+            if finding is None:
+                finding = InspectionFinding(
+                    object_id=oid.hex(), status=f["status"]
+                )
+                grouped[oid] = finding
+            finding.affected.append((int(f["version_id"]), f["rel_path"]))
+        findings = sorted(grouped.values(), key=lambda x: x.object_id)
+        for f in findings:
+            f.affected.sort()
+        return InspectionReport(
+            run_id=run_id,
+            status=row["status"],
+            version_ids=version_ids,
+            total_objects=total,
+            checked_objects=checked,
+            findings=findings,
+        )
+
     # ---- garbage collection -------------------------------------------
     def gc(self) -> GCResult:
         res = GCResult()
@@ -838,7 +1149,14 @@ class Repo:
         hb = _Heartbeat(self.index, op_id)
         hb.start()
         try:
+            # ``live`` is the protection set (version-reachable objects plus
+            # every live op pin); ``visited`` only deduplicates the graph
+            # traversal.  They must stay separate: a pinned object still has
+            # to be *walked* so its children become reachable, otherwise a
+            # partially-pinned graph (e.g. an inspection that releases pins
+            # block by block) would orphan objects a retained version uses.
             live: set[bytes] = set(self.index.all_pinned_ids())
+            visited: set[bytes] = set()
             queue: list[tuple[bytes, str]] = []
             for row in self.index.list_versions():
                 queue.append((row.root_id, "tree"))
@@ -849,8 +1167,9 @@ class Repo:
             while queue:
                 self._maybe_pause()
                 oid, kind = queue.pop()
-                if oid in live:
+                if oid in visited:
                     continue
+                visited.add(oid)
                 live.add(oid)
                 if kind == "block":
                     continue

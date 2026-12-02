@@ -6,6 +6,11 @@ meta        : repository-wide scalar settings (schema version, incarnation)
 versions    : one row per fully committed snapshot version
 ops         : in-flight archive/restore operations with a heartbeat
 op_objects  : objects pinned by an operation (GC roots while it runs)
+inspections           : payload inspections (run id, status)
+inspection_versions   : versions locked by an inspection at start time
+inspection_refs       : (version, object, repo-relative path) edges, one row
+                        per name (hard links therefore get one row each)
+inspection_objects    : persisted per-object check results (resume skips these)
 
 The index runs in WAL mode with a busy timeout, so multiple processes can
 drive archives, restores, deletes and GC concurrently; all write methods take
@@ -120,6 +125,54 @@ class Index:
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_op_objects_obj"
                     " ON op_objects(object_id)"
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS inspections (
+                        run_id     TEXT PRIMARY KEY,
+                        status     TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL,
+                        note       TEXT NOT NULL DEFAULT ''
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS inspection_versions (
+                        run_id     TEXT NOT NULL,
+                        version_id INTEGER NOT NULL,
+                        root_id    BLOB NOT NULL,
+                        note       TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (run_id, version_id)
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS inspection_refs (
+                        run_id     TEXT NOT NULL,
+                        version_id INTEGER NOT NULL,
+                        object_id  BLOB NOT NULL,
+                        rel_path   TEXT NOT NULL,
+                        PRIMARY KEY (run_id, version_id, object_id, rel_path)
+                    )
+                    """
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_inspection_refs_obj"
+                    " ON inspection_refs(object_id)"
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS inspection_objects (
+                        run_id     TEXT NOT NULL,
+                        object_id  BLOB NOT NULL,
+                        status     TEXT NOT NULL,
+                        checked_at REAL NOT NULL,
+                        PRIMARY KEY (run_id, object_id)
+                    )
+                    """
                 )
                 self._conn.execute(
                     "INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)",
@@ -273,3 +326,107 @@ class Index:
                 (cutoff,),
             ).fetchall()
         return {bytes(r["object_id"]) for r in rows}
+
+    # ---- payload inspections ------------------------------------------
+    def create_inspection(self, run_id: str, note: str = "") -> None:
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO inspections(run_id, status, created_at,"
+                " updated_at, note) VALUES(?, 'running', ?, ?, ?)",
+                (run_id, now, now, note),
+            )
+
+    def get_inspection(self, run_id: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM inspections WHERE run_id=?", (run_id,)
+            ).fetchone()
+
+    def set_inspection_status(self, run_id: str, status: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE inspections SET status=?, updated_at=? WHERE run_id=?",
+                (status, time.time(), run_id),
+            )
+
+    def add_inspection_versions(self, rows) -> None:
+        """rows: iterable of (run_id, version_id, root_id bytes, note)."""
+        with self._lock:
+            self._conn.executemany(
+                "INSERT INTO inspection_versions(run_id, version_id, root_id,"
+                " note) VALUES(?, ?, ?, ?)",
+                rows,
+            )
+
+    def list_inspection_versions(self, run_id: str) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM inspection_versions WHERE run_id=? ORDER BY version_id",
+                (run_id,),
+            ).fetchall()
+
+    def add_inspection_refs(self, rows) -> None:
+        """rows: iterable of (run_id, version_id, object_id bytes, rel_path)."""
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO inspection_refs(run_id, version_id,"
+                " object_id, rel_path) VALUES(?, ?, ?, ?)",
+                rows,
+            )
+
+    def all_inspection_ref_ids(self, run_id: str) -> set[bytes]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT object_id FROM inspection_refs WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+        return {bytes(r["object_id"]) for r in rows}
+
+    def add_inspection_results(self, run_id: str, rows) -> None:
+        """rows: iterable of (object_id bytes, status)."""
+        now = time.time()
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO inspection_objects(run_id, object_id,"
+                " status, checked_at) VALUES(?, ?, ?, ?)",
+                ((run_id, oid, status, now) for oid, status in rows),
+            )
+
+    def checked_inspection_ids(self, run_id: str) -> set[bytes]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT object_id FROM inspection_objects WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+        return {bytes(r["object_id"]) for r in rows}
+
+    def bad_inspection_ids(self, run_id: str) -> set[bytes]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT object_id FROM inspection_objects"
+                " WHERE run_id=? AND status != 'ok'",
+                (run_id,),
+            ).fetchall()
+        return {bytes(r["object_id"]) for r in rows}
+
+    def inspection_findings(self, run_id: str) -> list[sqlite3.Row]:
+        """One row per (bad object, locked version, repo-relative path)."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT r.version_id, r.rel_path, r.object_id, o.status"
+                " FROM inspection_refs r"
+                " JOIN inspection_objects o"
+                "   ON o.run_id = r.run_id AND o.object_id = r.object_id"
+                " WHERE r.run_id=? AND o.status != 'ok'"
+                " ORDER BY r.object_id, r.version_id, r.rel_path",
+                (run_id,),
+            ).fetchall()
+
+    def unpin_objects(self, op_id: str, object_ids) -> None:
+        """Release GC pins for objects the operation no longer needs."""
+        with self._lock:
+            self._conn.executemany(
+                "DELETE FROM op_objects WHERE op_id=? AND object_id=?",
+                ((op_id, oid) for oid in object_ids),
+            )
