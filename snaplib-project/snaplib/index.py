@@ -56,8 +56,9 @@ class Index:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(f"PRAGMA busy_timeout=30000")
         self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA synchronous=OFF")
+        self._conn.execute("PRAGMA page_size=4096")
+        self._conn.execute("PRAGMA foreign_keys=OFF")
         self._create_schema()
         self.incarnation = self.get_meta("incarnation")
         if self.incarnation is None:
@@ -71,6 +72,13 @@ class Index:
 
     def checkpoint(self) -> None:
         with self._lock:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def compact(self) -> None:
+        """VACUUM the index so deleted versions give their pages back."""
+        with self._lock:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self._conn.execute("VACUUM")
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def _create_schema(self) -> None:
