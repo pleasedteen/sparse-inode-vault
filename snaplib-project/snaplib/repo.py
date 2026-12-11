@@ -24,7 +24,7 @@ import os
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import codecs
@@ -51,6 +51,10 @@ from . import sparse
 
 BLOCK_SIZE = 4096
 HEARTBEAT_INTERVAL = 2.0
+# Pin records are stored as compact 32-byte-id batches.  Larger batches keep
+# the number of SQLite/WAL transactions low during a large image archive while
+# still bounding the in-memory pending list.
+PIN_BATCH_LIMIT = 1024
 
 
 # --------------------------------------------------------------------------
@@ -83,6 +87,8 @@ class GCResult:
     removed_stale_ops: int = 0
     live_objects_before: int = 0
     live_objects_after: int = 0
+    compacted_versions: int = 0
+    compacted_file_heads: int = 0
 
 
 class FilePauseEvent:
@@ -207,9 +213,11 @@ class Repo:
             try:
                 for op_id in stale:
                     self.index._conn.execute(
-                        "DELETE FROM op_objects WHERE op_id=?", (op_id,)
+                        "DELETE FROM op_pin_batches WHERE op_id=?", (op_id,)
                     )
-                    self.index._conn.execute("DELETE FROM ops WHERE op_id=?", (op_id,))
+                    self.index._conn.execute(
+                        "DELETE FROM ops WHERE op_id=?", (op_id,)
+                    )
                 self.index._conn.execute("COMMIT")
             except BaseException:
                 if self.index._conn.in_transaction:
@@ -268,7 +276,7 @@ class Repo:
     def _put(self, data: bytes, op_id: str, pending: list[bytes]) -> bytes:
         oid = self.store.put(data)
         pending.append(oid)
-        if len(pending) >= 128:
+        if len(pending) >= PIN_BATCH_LIMIT:
             self._flush_pins(op_id, pending)
         return oid
 
@@ -487,6 +495,182 @@ class Repo:
             return blocks, extents, head.size, head.block_size
         raise CorruptRepository("unknown file manifest type")
 
+    # ---- delta-chain compaction for GC -------------------------------
+    def _resolve_file_chain(self, head_id: bytes) -> dict:
+        """Resolve a full/delta chain and retain its terminal full base.
+
+        Unlike :meth:`_materialize`, this also returns the per-block ids of the
+        terminal ``FileManifest`` so a chain can be collapsed into one cumulative
+        delta against that stable base.
+        """
+        head = codecs.decode(self.store.get(head_id))
+        if isinstance(head, FileManifest):
+            nblocks = (
+                head.size + head.block_size - 1
+            ) // head.block_size
+            present = _present_block_map(head.extents, nblocks)
+            blocks: list[bytes | None] = [None] * nblocks
+            it = iter(head.blocks)
+            for i, flag in enumerate(present):
+                if flag:
+                    blocks[i] = next(it)
+            return {
+                "blocks": blocks,
+                "extents": list(head.extents),
+                "base_extents": list(head.extents),
+                "base_blocks": blocks,
+                "size": head.size,
+                "block_size": head.block_size,
+                "mode": head.mode,
+                "mtime_ns": head.mtime_ns,
+                "base_id": head_id,
+            }
+        if isinstance(head, DeltaManifest):
+            parent = self._resolve_file_chain(head.parent)
+            if parent["block_size"] != head.block_size or parent["size"] != head.size:
+                raise CorruptRepository("delta chain size mismatch")
+            blocks = list(parent["blocks"])
+            for index, new_id in head.changes:
+                if index >= len(blocks):
+                    raise CorruptRepository("delta change out of range")
+                blocks[index] = new_id
+            extents = (
+                list(head.extents)
+                if head.extents is not None
+                else parent["extents"]
+            )
+            return {
+                "blocks": blocks,
+                "extents": extents,
+                "base_extents": parent["base_extents"],
+                "base_blocks": parent["base_blocks"],
+                "size": head.size,
+                "block_size": head.block_size,
+                "mode": head.mode,
+                "mtime_ns": head.mtime_ns,
+                "base_id": parent["base_id"],
+            }
+        raise CorruptRepository("unknown file manifest type")
+
+    def _delta_chain_has_repeated_changes(self, head_id: bytes) -> bool:
+        """Return True if one block index is rewritten by multiple chain deltas.
+
+        Distinct-page delta chains (the ordinary incremental backup case) are
+        already storage-efficient and must not be rewritten by GC.  Repeated
+        overwrite of the same range creates obsolete intermediate generations;
+        collapsing that chain lets GC reclaim their payloads and manifests.
+        """
+        counts: dict[int, int] = {}
+
+        def walk(object_id: bytes) -> bool:
+            manifest = codecs.decode(self.store.get(object_id))
+            if isinstance(manifest, FileManifest):
+                return False
+            if not isinstance(manifest, DeltaManifest):
+                raise CorruptRepository("unknown file manifest type")
+            repeated = walk(manifest.parent)
+            for index, _new_id in manifest.changes:
+                counts[index] = counts.get(index, 0) + 1
+                if counts[index] > 1:
+                    repeated = True
+            return repeated
+
+        return walk(head_id)
+
+    def _compact_file_head(self, head_id: bytes) -> tuple[bytes, bool]:
+        """Return a compact head id for one repeatedly-overwritten file chain.
+
+        A full manifest is already a stable base.  A chain with repeated block
+        overwrites is collapsed to one cumulative delta whose parent is the
+        terminal full manifest.  This removes intermediate generations while
+        preserving the exact final block map and sparse layout.  Ordinary
+        chains where each delta changes fresh pages are left intact.
+        """
+        head = codecs.decode(self.store.get(head_id))
+        if isinstance(head, FileManifest):
+            return head_id, False
+        if not isinstance(head, DeltaManifest):
+            raise CorruptRepository("unknown file manifest type")
+        if not self._delta_chain_has_repeated_changes(head_id):
+            return head_id, False
+
+        state = self._resolve_file_chain(head_id)
+        base_blocks = state["base_blocks"]
+        changes: list[tuple[int, bytes | None]] = []
+        for index, final_id in enumerate(state["blocks"]):
+            if final_id != base_blocks[index]:
+                changes.append((index, final_id))
+
+        same_extents = [
+            (e.start, e.length) for e in state["extents"]
+        ] == [(e.start, e.length) for e in state["base_extents"]]
+        if not changes and same_extents:
+            # Content is identical to the terminal base; the tree entry still
+            # carries the current mode for restoration.
+            return state["base_id"], True
+
+        compact = DeltaManifest(
+            size=state["size"],
+            mode=state["mode"],
+            mtime_ns=state["mtime_ns"],
+            block_size=state["block_size"],
+            parent=state["base_id"],
+            extents=None if same_extents else state["extents"],
+            changes=changes,
+        )
+        return self.store.put(compact.encode()), True
+
+    def _compact_tree(
+        self, tree_id: bytes, file_id_map: dict[bytes, bytes], stats: list[int]
+    ) -> bytes:
+        """Rewrite a tree, replacing compacted file-head references."""
+        tree = codecs.decode(self.store.get(tree_id))
+        entries: list[TreeEntry] = []
+        changed = False
+        for entry in tree.entries:
+            if entry.kind == KIND_DIR:
+                new_ref = self._compact_tree(entry.ref, file_id_map, stats)
+                if new_ref != entry.ref:
+                    changed = True
+                entries.append(replace(entry, ref=new_ref))
+            elif entry.kind == KIND_FILE and entry.ref is not None:
+                old_id = entry.ref
+                new_id = file_id_map.get(old_id)
+                if new_id is None:
+                    new_id, was_delta = self._compact_file_head(old_id)
+                    file_id_map[old_id] = new_id
+                    if was_delta:
+                        stats[1] += 1
+                if new_id != old_id:
+                    changed = True
+                entries.append(replace(entry, ref=new_id))
+            else:
+                entries.append(entry)
+        if not changed:
+            return tree_id
+        return self.store.put(TreeManifest(entries).encode())
+
+    def _compact_version_chains(self, result: GCResult) -> None:
+        """Compact committed version graphs before reachability analysis.
+
+        Rewritten roots are committed in SQLite before the deletion pass.
+        Objects still needed by a live paused operation remain in
+        ``op_pin_batches`` and therefore stay in the GC live set.  A version
+        whose graph is unreadable is left untouched; the normal GC traversal
+        reports the missing reachable object.
+        """
+        stats = [0, 0]  # versions rewritten, file heads compacted
+        for row in self.index.list_versions():
+            try:
+                new_root = self._compact_tree(row.root_id, {}, stats)
+            except (MissingObject, ObjectCorrupt, ValueError, CorruptRepository):
+                continue
+            if new_root != row.root_id:
+                self.index.update_version_root(row.id, new_root)
+                stats[0] += 1
+        result.compacted_versions += stats[0]
+        result.compacted_file_heads += stats[1]
+
     # ---- listing / deletion -------------------------------------------
     def list_versions(self) -> list[VersionInfo]:
         return [
@@ -529,7 +713,7 @@ class Repo:
                     row = self.index.get_version(vid)
                     root_id = row.root_id
                     self.index._conn.execute(
-                        "INSERT OR IGNORE INTO op_objects(op_id, object_id)"
+                        "INSERT INTO op_pin_batches(op_id, object_ids)"
                         " VALUES(?, ?)",
                         (op_id, root_id),
                     )
@@ -838,6 +1022,9 @@ class Repo:
         hb = _Heartbeat(self.index, op_id)
         hb.start()
         try:
+            # Collapse long delta chains first so repeated overwrite
+            # generations can become unreachable and be reclaimed below.
+            self._compact_version_chains(res)
             live: set[bytes] = set(self.index.all_pinned_ids())
             queue: list[tuple[bytes, str]] = []
             for row in self.index.list_versions():

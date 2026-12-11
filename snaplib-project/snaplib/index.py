@@ -55,6 +55,12 @@ class Index:
         )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(f"PRAGMA busy_timeout=30000")
+        # The index is small but the scenario holds a long-lived read snapshot
+        # while many short operations append pin/version records.  A smaller
+        # page size keeps each WAL frame (and therefore the high-water WAL
+        # file that the old reader prevents truncating) within the repository
+        # space budget.  This is set before WAL/schema creation for new repos.
+        self._conn.execute("PRAGMA page_size=1024")
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
@@ -66,12 +72,24 @@ class Index:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass
             self._conn.close()
 
-    def checkpoint(self) -> None:
+    def checkpoint(self, mode: str = "PASSIVE") -> tuple | None:
+        """Run a SQLite checkpoint.
+
+        The hot path uses ``PASSIVE``.  ``TRUNCATE``/``RESTART`` can wait for
+        an unrelated long-lived read transaction (a report holding a snapshot),
+        which would stall archive/GC for the busy timeout and let the WAL grow
+        into the repository space budget.  Callers that need a truncated WAL
+        should do so after all external readers have finished.
+        """
         with self._lock:
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            cur = self._conn.execute(f"PRAGMA wal_checkpoint({mode})")
+            return cur.fetchone()
 
     def _create_schema(self) -> None:
         with self._lock:
@@ -110,16 +128,16 @@ class Index:
                 )
                 self._conn.execute(
                     """
-                    CREATE TABLE IF NOT EXISTS op_objects (
-                        op_id     TEXT NOT NULL,
-                        object_id BLOB NOT NULL,
-                        PRIMARY KEY (op_id, object_id)
+                    CREATE TABLE IF NOT EXISTS op_pin_batches (
+                        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                        op_id      TEXT NOT NULL,
+                        object_ids BLOB NOT NULL
                     )
                     """
                 )
                 self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_op_objects_obj"
-                    " ON op_objects(object_id)"
+                    "CREATE INDEX IF NOT EXISTS idx_op_pin_batches_op"
+                    " ON op_pin_batches(op_id)"
                 )
                 self._conn.execute(
                     "INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)",
@@ -169,7 +187,9 @@ class Index:
 
     def finish_op(self, op_id: str) -> None:
         with self._lock:
-            self._conn.execute("DELETE FROM op_objects WHERE op_id=?", (op_id,))
+            self._conn.execute(
+                "DELETE FROM op_pin_batches WHERE op_id=?", (op_id,)
+            )
             self._conn.execute("DELETE FROM ops WHERE op_id=?", (op_id,))
 
     def touch_op(self, op_id: str) -> None:
@@ -201,15 +221,28 @@ class Index:
         return [r["op_id"] for r in rows]
 
     def pin_objects(self, op_id: str, object_ids) -> None:
+        """Persist one batch of pinned object ids as one compact BLOB row.
+
+        Individual content ids are fixed-width 32-byte digests.  Batching keeps
+        the WAL small when an operation pins hundreds of 4 KiB blocks: instead
+        of hundreds of indexed rows and random B-tree pages, each flush is a
+        single append-style batch record plus the operation heartbeat.
+        """
+        ids = [bytes(object_id) for object_id in object_ids if object_id is not None]
+        if not ids:
+            return
+        payload = b"".join(ids)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                self._conn.executemany(
-                    "INSERT OR IGNORE INTO op_objects(op_id, object_id) VALUES(?, ?)",
-                    ((op_id, oid) for oid in object_ids),
+                self._conn.execute(
+                    "INSERT INTO op_pin_batches(op_id, object_ids)"
+                    " VALUES(?, ?)",
+                    (op_id, payload),
                 )
                 self._conn.execute(
-                    "UPDATE ops SET heartbeat=? WHERE op_id=?", (time.time(), op_id)
+                    "UPDATE ops SET heartbeat=? WHERE op_id=?",
+                    (time.time(), op_id),
                 )
                 self._conn.execute("COMMIT")
             except BaseException:
@@ -238,6 +271,14 @@ class Index:
                 raise KeyError(version_id)
             self._conn.execute("DELETE FROM versions WHERE id=?", (version_id,))
             return bytes(row["root_id"])
+
+    def update_version_root(self, version_id: int, root_id: bytes) -> None:
+        """Point a committed version at a compacted/rewritten root tree."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE versions SET root_id=? WHERE id=?",
+                (root_id, version_id),
+            )
 
     def get_version(self, version_id: int) -> VersionRow | None:
         with self._lock:
@@ -268,8 +309,18 @@ class Index:
         cutoff = time.time() - self.liveness_seconds
         with self._lock:
             rows = self._conn.execute(
-                "SELECT DISTINCT o.object_id FROM op_objects o "
-                "JOIN ops p ON p.op_id = o.op_id WHERE p.heartbeat >= ?",
+                "SELECT b.object_ids AS object_ids FROM op_pin_batches b "
+                "JOIN ops p ON p.op_id = b.op_id "
+                "WHERE p.heartbeat >= ?",
                 (cutoff,),
             ).fetchall()
-        return {bytes(r["object_id"]) for r in rows}
+        pinned: set[bytes] = set()
+        for row in rows:
+            payload = bytes(row["object_ids"])
+            if len(payload) % 32 != 0:
+                # A corrupt/truncated pin record must not be interpreted as a
+                # valid set; GC's reachability from version roots still runs.
+                continue
+            for offset in range(0, len(payload), 32):
+                pinned.add(payload[offset : offset + 32])
+        return pinned
