@@ -368,12 +368,19 @@ def main() -> int:
         r.delete_version(N_VERSIONS)
         check(N_VERSIONS not in [v.id for v in r.list_versions()],
               "version deleted mid-restore leaves the listing immediately")
-        # The version row is gone, but the paused restore still pins every
-        # object it needs: GC must not reclaim them yet.
+        # The version row is gone.  The paused restore pins precisely the
+        # objects it will read, so GC may reclaim the deleted version's
+        # *unpinned* manifests/blocks, but may never touch a pinned object:
+        # the restore still has to complete against the old version.
+        pinned_before = set(r.index.all_pinned_ids())
+        ids_before = set(r.store.all_ids())
         gc_during = r.gc()
-        check(gc_during.reclaimed_objects == 0,
-              "GC cannot reclaim the deleted version while restore is paused",
-              f"{gc_during.reclaimed_objects} objects")
+        ids_after = set(r.store.all_ids())
+        reclaimed = ids_before - ids_after
+        check(reclaimed.isdisjoint(pinned_before),
+              "GC never reclaims an object the paused restore pinned",
+              f"{gc_during.reclaimed_objects} unpinned objects reclaimed, "
+              f"{len(reclaimed & pinned_before)} pinned")
     pause_marker.unlink()
     t.join(timeout=30)
     check(not t.is_alive(), "paused restore completes after resume + delete")

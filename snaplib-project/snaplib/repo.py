@@ -24,7 +24,7 @@ import os
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import codecs
@@ -634,10 +634,111 @@ class Repo:
             self.index.pin_objects(op_id, live)
 
     def _pin_version_graph(self, op_id: str, root_id: bytes) -> None:
-        """Pin every object reachable from a version root (no pause points).
+        """Pin exactly the objects a restore of *root_id* will read.
 
-        Missing/corrupt objects are not fatal here: the restore phase reports
-        the affected paths.  Only reachable, readable objects get pinned.
+        Delta chains are resolved the same way the restore itself resolves
+        them, so a block that an ancestor manifest once referenced but a
+        later change superseded is *not* pinned: restoring this version can
+        never read it.  Missing/corrupt objects are not fatal here — the
+        restore phase reports the affected paths; we fall back to structural
+        pinning for whatever could not be resolved.
+        """
+        pending: list[bytes] = []
+        seen: set[bytes] = set()
+
+        def flush() -> None:
+            if pending:
+                self._pin_traversal(op_id, pending)
+                pending.clear()
+
+        def add(oid: bytes | None) -> None:
+            if oid is not None and oid not in seen:
+                seen.add(oid)
+                pending.append(oid)
+                if len(pending) >= 256:
+                    flush()
+
+        def walk_tree(tree_id: bytes) -> None:
+            add(tree_id)
+            try:
+                tree = codecs.decode(self.store.get(tree_id))
+            except (MissingObject, ObjectCorrupt, ValueError):
+                self._pin_graph_structural(op_id, tree_id)
+                return
+            if not isinstance(tree, TreeManifest):
+                return
+            for e in tree.entries:
+                if e.ref is None:
+                    continue
+                if e.kind == KIND_DIR:
+                    walk_tree(e.ref)
+                elif e.kind == KIND_FILE:
+                    walk_file(e.ref)
+
+        def walk_file(head_id: bytes) -> None:
+            if head_id in seen:
+                return
+            self._pin_file_graph(head_id, add)
+
+        walk_tree(root_id)
+        flush()
+
+    def _pin_file_graph(self, head_id: bytes, add) -> None:
+        """Pin one file head: every manifest on its delta chain plus the
+        *resolved* block ids the restore will actually read.
+
+        A block superseded by a later delta change is never pinned, because
+        restoring this version can never read it.  The chain is decoded in a
+        single pass (each object read exactly once) and the final block list
+        is folded from the in-memory manifests, so pinning costs no extra
+        object-store reads.  On any unreadable object the whole subtree is
+        pinned structurally instead, so GC cannot remove something the
+        (failing) restore might still touch.
+        """
+        chain: list[tuple[bytes, object]] = []
+        cur_id = head_id
+        try:
+            while True:
+                manifest = codecs.decode(self.store.get(cur_id))
+                if isinstance(manifest, FileManifest):
+                    chain.append((cur_id, manifest))
+                    break
+                if isinstance(manifest, DeltaManifest):
+                    chain.append((cur_id, manifest))
+                    cur_id = manifest.parent
+                    continue
+                # Unexpected manifest type: conservatively pin everything.
+                self._pin_graph_structural(op_id=None, root_id=head_id,
+                                           sink=add)
+                return
+        except (MissingObject, ObjectCorrupt, ValueError):
+            self._pin_graph_structural(op_id=None, root_id=head_id, sink=add)
+            return
+
+        # Fold the chain (tail = full manifest first) entirely in memory.
+        full = chain[-1][1]
+        nblocks = (full.size + full.block_size - 1) // full.block_size
+        blocks: list[bytes | None] = [None] * nblocks
+        present = _present_block_map(full.extents, nblocks)
+        it = iter(full.blocks)
+        for i, flag in enumerate(present):
+            if flag:
+                blocks[i] = next(it)
+        for _id, delta in reversed(chain[:-1]):
+            for index, new_id in delta.changes:
+                blocks[index] = new_id
+
+        for cid, _manifest in chain:
+            add(cid)
+        for bid in blocks:
+            add(bid)
+
+    def _pin_graph_structural(self, op_id, root_id: bytes, sink=None) -> None:
+        """Pin every object structurally reachable from *root_id*.
+
+        Used as the conservative fallback when a manifest in the version
+        graph cannot be read: over-pinning is safe (GC only reclaims less),
+        while under-pinning could delete a payload the restore still needs.
         """
         seen: set[bytes] = set()
         pending: list[bytes] = []
@@ -651,7 +752,10 @@ class Repo:
                 data = self.store.get(oid)
             except (MissingObject, ObjectCorrupt):
                 continue
-            pending.append(oid)
+            if sink is not None:
+                sink(oid)
+            else:
+                pending.append(oid)
             try:
                 manifest = codecs.decode(data)
             except ValueError:
@@ -661,14 +765,15 @@ class Repo:
                     if e.ref is not None:
                         queue.append(e.ref)
             elif isinstance(manifest, FileManifest):
-                pending.extend(manifest.blocks)
+                queue.extend(manifest.blocks)
             elif isinstance(manifest, DeltaManifest):
                 queue.append(manifest.parent)
-                pending.extend(b for _, b in manifest.changes if b is not None)
-            if len(pending) >= 256:
+                queue.extend(b for _, b in manifest.changes if b is not None)
+            if sink is None and len(pending) >= 256:
                 self._pin_traversal(op_id, pending)
                 pending.clear()
-        self._pin_traversal(op_id, pending)
+        if sink is None:
+            self._pin_traversal(op_id, pending)
 
     def _restore_tree(
         self,
@@ -831,6 +936,85 @@ class Repo:
             result.affected.append(rel_str)
 
     # ---- garbage collection -------------------------------------------
+    def _compact_version(
+        self,
+        version_id: int,
+        root_id: bytes,
+        compacted_files: dict[bytes, bytes],
+        gc_pins: list[bytes],
+    ) -> bytes:
+        """Rewrite one version so every file head is a self-contained
+        full manifest (no delta parents).
+
+        New objects are written to the store, pinned by the GC operation and
+        immediately made reachable from the version row, so an interruption
+        between compaction and the deletion sweep cannot orphan them.
+        """
+        new_root = self._compact_tree(root_id, compacted_files, gc_pins)
+        if new_root != root_id:
+            self.index.update_version_root(version_id, new_root)
+        return new_root
+
+    def _compact_tree(
+        self,
+        tree_id: bytes,
+        compacted_files: dict[bytes, bytes],
+        gc_pins: list[bytes],
+    ) -> bytes:
+        tree = codecs.decode(self.store.get(tree_id))
+        changed = False
+        new_entries: list[TreeEntry] = []
+        for e in tree.entries:
+            if e.kind == KIND_DIR and e.ref is not None:
+                new_ref = self._compact_tree(e.ref, compacted_files, gc_pins)
+                if new_ref != e.ref:
+                    changed = True
+                    e = replace(e, ref=new_ref)
+            elif e.kind == KIND_FILE and e.ref is not None:
+                new_ref = self._compact_file(e.ref, compacted_files, gc_pins)
+                if new_ref != e.ref:
+                    changed = True
+                    e = replace(e, ref=new_ref)
+            new_entries.append(e)
+        if not changed:
+            return tree_id
+        new_id = self.store.put(TreeManifest(new_entries).encode())
+        gc_pins.append(new_id)
+        return new_id
+
+    def _compact_file(
+        self,
+        head_id: bytes,
+        compacted_files: dict[bytes, bytes],
+        gc_pins: list[bytes],
+    ) -> bytes:
+        cached = compacted_files.get(head_id)
+        if cached is not None:
+            return cached
+        head = codecs.decode(self.store.get(head_id))
+        if isinstance(head, FileManifest):
+            # Already self-contained: nothing to rewrite.
+            compacted_files[head_id] = head_id
+            return head_id
+        if not isinstance(head, DeltaManifest):
+            compacted_files[head_id] = head_id
+            return head_id
+        blocks, extents, size, block_size = self._materialize(head)
+        full = FileManifest(
+            size=size,
+            mode=head.mode,
+            mtime_ns=head.mtime_ns,
+            block_size=block_size,
+            extents=extents,
+            blocks=[b for b in blocks if b is not None],
+        )
+        new_id = self.store.put(full.encode())
+        compacted_files[head_id] = new_id
+        # Pinned by the GC op; the version's root-closure traversal also
+        # reaches the new manifest and every block it references.
+        gc_pins.append(new_id)
+        return new_id
+
     def gc(self) -> GCResult:
         res = GCResult()
         res.removed_stale_ops = self.reap_stale_ops()
@@ -838,19 +1022,53 @@ class Repo:
         hb = _Heartbeat(self.index, op_id)
         hb.start()
         try:
-            live: set[bytes] = set(self.index.all_pinned_ids())
+            # Objects the GC itself writes while compacting are pinned too.
+            gc_pins: list[bytes] = []
+
+            # Delta-chain compaction.  A version deletion marks this as due:
+            # surviving versions can otherwise chain into manifests whose
+            # payload blocks belong only to deleted versions, making them
+            # unreclaimable.  Rewriting their heads as full manifests breaks
+            # those chains before reachability analysis.
+            if self.index.compaction_due():
+                versions = self.index.list_versions()
+                compacted_files: dict[bytes, bytes] = {}
+                for row in versions:
+                    self._maybe_pause()
+                    self._compact_version(
+                        row.id, row.root_id, compacted_files, gc_pins,
+                    )
+                self.index.clear_compaction_due()
+            if gc_pins:
+                self.index.pin_objects(op_id, gc_pins)
+
+            # Two distinct kinds of GC roots:
+            #   * operation pins are an explicit, *complete* enumeration of
+            #     every object an in-flight op will read, so each pinned id is
+            #     kept but treated as a terminal root — its references are not
+            #     derived here (precise restore pinning omits blocks that a
+            #     delta superseded, which the pinning op can never read);
+            #   * version roots are traversed with full graph closure so every
+            #     object a retained version can reach is kept.
+            pinned = set(self.index.all_pinned_ids())
+            live: set[bytes] = set(pinned)
+
             queue: list[tuple[bytes, str]] = []
             for row in self.index.list_versions():
                 queue.append((row.root_id, "tree"))
-            # Pinned objects have no statically known type; classify on read.
-            for oid in list(live):
-                queue.append((oid, "unknown"))
 
+            # ``traversed`` marks version-reachable nodes whose outgoing
+            # references have already been enumerated.  A pinned object that
+            # is also version-reachable is still traversed (the retained
+            # version's closure must be complete); a pinned object that no
+            # retained version reaches stays a terminal root.
+            traversed: set[bytes] = set()
             while queue:
                 self._maybe_pause()
                 oid, kind = queue.pop()
-                if oid in live:
+                if oid in traversed:
                     continue
+                traversed.add(oid)
                 live.add(oid)
                 if kind == "block":
                     continue

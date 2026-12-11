@@ -231,13 +231,47 @@ class Index:
 
     def delete_version(self, version_id: int) -> bytes:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT root_id FROM versions WHERE id=?", (version_id,)
-            ).fetchone()
-            if row is None:
-                raise KeyError(version_id)
-            self._conn.execute("DELETE FROM versions WHERE id=?", (version_id,))
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT root_id FROM versions WHERE id=?", (version_id,)
+                ).fetchone()
+                if row is None:
+                    self._conn.execute("ROLLBACK")
+                    raise KeyError(version_id)
+                self._conn.execute(
+                    "DELETE FROM versions WHERE id=?", (version_id,)
+                )
+                # A version disappeared: surviving versions may still chain
+                # into it through delta manifests, so the next GC must
+                # compact their chains before reachability analysis.
+                self._conn.execute(
+                    "INSERT INTO meta(key, value) VALUES('compaction_due', '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value='1'"
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
             return bytes(row["root_id"])
+
+    def update_version_root(self, version_id: int, root_id: bytes) -> None:
+        """Point a version at a new (compacted) root object."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE versions SET root_id=? WHERE id=?",
+                (root_id, version_id),
+            )
+
+    def compaction_due(self) -> bool:
+        return self.get_meta("compaction_due") == "1"
+
+    def clear_compaction_due(self) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM meta WHERE key='compaction_due'"
+            )
 
     def get_version(self, version_id: int) -> VersionRow | None:
         with self._lock:
